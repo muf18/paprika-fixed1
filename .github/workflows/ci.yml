@@ -1,0 +1,361 @@
+name: paprika-ci
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+  CARGO_NET_GIT_FETCH_WITH_CLI: true
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+  ANDROID_SIGN: ${{ vars.ANDROID_SIGN || 'false' }}
+  IOS_SIGN: ${{ vars.IOS_SIGN || 'false' }}
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  rust-server:
+    name: Server (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-13, macos-14]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ github.token }}
+          fetch-depth: 0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v2
+        with:
+          version: "28.x"
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Build & Test workspace
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --workspace --all-features
+
+      - name: Build server (release)
+        run: cargo build -p stream-server --release
+
+      - name: Upload server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-${{ runner.os }}
+          path: |
+            target/release/stream-server*
+            target/release/stream-server.exe
+          if-no-files-found: ignore
+
+  flutter-windows:
+    name: Flutter Desktop (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ github.token }}
+          fetch-depth: 0
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v2
+        with:
+          version: "28.x"
+
+      - name: Generate Dart protobufs
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.pub-cache/bin:$PATH"
+          dart pub global activate protoc_plugin
+          mkdir -p paprika_client/lib/proto
+          protoc --proto_path="proto/proto" --dart_out=paprika_client/lib "proto/proto/stream.proto"
+          mv -f paprika_client/lib/stream.pb.dart paprika_client/lib/proto/stream.pb.dart
+
+      - name: Prepare Windows platform
+        shell: bash
+        run: |
+          cd paprika_client
+          flutter pub get
+          flutter create . --platforms=windows
+          flutter config --enable-windows-desktop
+
+      - name: Build Windows app (Release)
+        shell: bash
+        run: |
+          cd paprika_client
+          flutter build windows --release
+
+      - name: Upload Windows desktop app
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-windows
+          path: paprika_client/build/windows/x64/runner/Release/
+
+  flutter-macos:
+    name: Flutter Desktop (macOS ${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-13, macos-14]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ github.token }}
+          fetch-depth: 0
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v2
+        with:
+          version: "28.x"
+
+      - name: Generate Dart protobufs
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.pub-cache/bin:$PATH"
+          dart pub global activate protoc_plugin
+          mkdir -p paprika_client/lib/proto
+          protoc --proto_path="proto/proto" --dart_out=paprika_client/lib "proto/proto/stream.proto"
+          mv -f paprika_client/lib/stream.pb.dart paprika_client/lib/proto/stream.pb.dart
+
+      - name: Prepare macOS platform
+        shell: bash
+        run: |
+          cd paprika_client
+          flutter pub get
+          flutter create . --platforms=macos
+          flutter config --enable-macos-desktop
+
+      - name: Build macOS app (Release)
+        shell: bash
+        run: |
+          cd paprika_client
+          flutter build macos --release
+
+      - name: Upload macOS desktop app
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-macos-${{ matrix.runner }}
+          path: paprika_client/build/macos/Build/Products/Release/*.app
+
+  flutter-android:
+    name: Flutter Android (Release signed with debug key)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ github.token }}
+          fetch-depth: 0
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Setup Java 17 (for AGP)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v2
+        with:
+          version: "28.x"
+
+      - name: Generate Dart protobufs
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.pub-cache/bin:$PATH"
+          dart pub global activate protoc_plugin
+          mkdir -p paprika_client/lib/proto
+          protoc --proto_path="proto/proto" --dart_out=paprika_client/lib "proto/proto/stream.proto"
+          mv -f paprika_client/lib/stream.pb.dart paprika_client/lib/proto/stream.pb.dart
+
+      - name: Prepare Android platform
+        shell: bash
+        run: |
+          cd paprika_client
+          flutter pub get
+          flutter create . --platforms=android
+
+      - name: Generate a local debug keystore (for release signing)
+        shell: bash
+        run: |
+          cd paprika_client/android/app
+          keytool -genkey -v -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Write key.properties (uses debug keystore for release)
+        shell: bash
+        run: |
+          cd paprika_client/android
+          cat > key.properties <<'EOF'
+          storePassword=android
+          keyPassword=android
+          keyAlias=androiddebugkey
+          storeFile=app/debug.keystore
+          EOF
+
+      - name: Ensure keystoreProperties and signingConfigs.release
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="paprika_client/android/app/build.gradle"
+          if [ ! -f "$APP" ]; then
+            echo "Android not created; creating now"
+            cd paprika_client && flutter create . --platforms=android && cd ..
+          fi
+          python3 - <<'PY'
+import pathlib, re
+p = pathlib.Path("paprika_client/android/app/build.gradle")
+s = p.read_text(encoding="utf-8")
+
+# ensure keystoreProperties block at top
+if "keystoreProperties = new Properties()" not in s:
+    pre = (
+        'def keystoreProperties = new Properties()\n'
+        'def keystorePropertiesFile = rootProject.file("key.properties")\n'
+        'if (keystorePropertiesFile.exists()) {\n'
+        '    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))\n'
+        '}\n'
+    )
+    s = pre + s
+
+# inject signingConfigs.release inside first android { ... }
+if "signingConfigs" not in s:
+    s = re.sub(
+        r'android\s*\{',
+        'android {\n'
+        '    signingConfigs {\n'
+        '        release {\n'
+        '            if (keystoreProperties["storeFile"]) {\n'
+        '                keyAlias keystoreProperties["keyAlias"]\n'
+        '                keyPassword keystoreProperties["keyPassword"]\n'
+        '                storeFile file(keystoreProperties["storeFile"])\n'
+        '                storePassword keystoreProperties["storePassword"]\n'
+        '            }\n'
+        '        }\n'
+        '    }',
+        s, count=1, flags=re.S
+    )
+
+# ensure buildTypes.release uses signingConfigs.release
+if "buildTypes" in s and "signingConfig signingConfigs.release" not in s:
+    s = re.sub(
+        r'(buildTypes\s*\{\s*release\s*\{)',
+        r'\1\n            signingConfig signingConfigs.release',
+        s, count=1, flags=re.S
+    )
+
+p.write_text(s, encoding="utf-8")
+print("Patched:", p)
+PY
+
+      - name: Build AAB (Release)
+        shell: bash
+        run: |
+          cd paprika_client
+          flutter build appbundle --release
+
+      - name: Build APK (Release, universal)
+        shell: bash
+        run: |
+          cd paprika_client
+          flutter build apk --release
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-android
+          path: |
+            paprika_client/build/app/outputs/bundle/release/*.aab
+            paprika_client/build/app/outputs/flutter-apk/*.apk
+
+  flutter-ios:
+    name: Flutter iOS (IPA)
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ github.token }}
+          fetch-depth: 0
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v2
+        with:
+          version: "28.x"
+
+      - name: Generate Dart protobufs
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.pub-cache/bin:$PATH"
+          dart pub global activate protoc_plugin
+          mkdir -p paprika_client/lib/proto
+          protoc --proto_path="proto/proto" --dart_out=paprika_client/lib "proto/proto/stream.proto"
+          mv -f paprika_client/lib/stream.pb.dart paprika_client/lib/proto/stream.pb.dart
+
+      - name: Prepare iOS platform
+        shell: bash
+        run: |
+          cd paprika_client
+          flutter pub get
+          flutter create . --platforms=ios
+          cd ios && pod install --repo-update
+
+      - name: Import signing certs & profiles (optional)
+        if: env.IOS_SIGN == 'true'
+        uses: apple-actions/import-codesign-certs@v2
+        with:
+          p12-file-base64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          p12-password: ${{ secrets.APPLE_CERT_PASSWORD }}
+          mobileprovision-base64: ${{ secrets.APPLE_MOBILEPROVISION_BASE64 }}
+
+      - name: Build IPA (unsigned)
+        if: env.IOS_SIGN != 'true'
+        shell: bash
+        run: |
+          cd paprika_client
+          flutter build ipa --no-codesign
+
+      - name: Build IPA (signed)
+        if: env.IOS_SIGN == 'true'
+        shell: bash
+        run: |
+          cd paprika_client
+          flutter build ipa
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-ios
+          path: paprika_client/build/ios/ipa/*.ipa
